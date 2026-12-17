@@ -1,0 +1,642 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#05070d">
+<title>تشخیص دست — الگوریتم کلاسیک</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    height: 100%; overflow: hidden; background: #05070d; color: #e6edf7;
+    font-family: system-ui, -apple-system, "Segoe UI", Tahoma, sans-serif;
+    user-select: none;
+  }
+  #app { display: flex; flex-direction: column; height: 100dvh; }
+
+  #stage { position: relative; flex: 1; overflow: hidden; background: #000; }
+  #video, #overlay { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #video { object-fit: cover; }
+  #stage.mirror #video, #stage.mirror #overlay { transform: scaleX(-1); }
+
+  #hud {
+    position: absolute; top: 12px; left: 50%; transform: translateX(-50%);
+    background: rgba(10,15,25,.72); backdrop-filter: blur(8px);
+    padding: 7px 14px; border-radius: 99px; font-size: 13px;
+    border: 1px solid rgba(255,255,255,.08); white-space: nowrap;
+    pointer-events: none; z-index: 5;
+  }
+  #hud:empty { display: none; }
+
+  #panel {
+    padding: 14px 16px calc(14px + env(safe-area-inset-bottom));
+    background: linear-gradient(180deg, #0b1018, #070a11);
+    border-top: 1px solid rgba(255,255,255,.07);
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  #readout { display: flex; align-items: center; gap: 14px; }
+  #numFingers {
+    font-size: 42px; font-weight: 800; line-height: 1;
+    color: #38bdf8; min-width: 62px; text-align: center;
+    text-shadow: 0 0 22px rgba(56,189,248,.45);
+    font-variant-numeric: tabular-nums;
+  }
+  #caption { font-size: 15px; color: #93a4bd; line-height: 1.5; flex: 1; }
+  #caption small { display: block; font-size: 12px; opacity: .7; margin-top: 4px; }
+
+  #buttons { display: flex; gap: 10px; }
+  button {
+    flex: 1; padding: 14px 12px; border-radius: 14px; border: 1px solid rgba(255,255,255,.12);
+    background: #131b28; color: #e6edf7; font-size: 15px; font-weight: 600;
+    font-family: inherit; cursor: pointer; transition: .15s;
+  }
+  button:active { transform: scale(.97); }
+  button.primary {
+    background: linear-gradient(135deg, #0ea5e9, #6366f1);
+    border-color: transparent; box-shadow: 0 6px 22px rgba(14,165,233,.35);
+  }
+  button:disabled { opacity: .45; }
+
+  #loader {
+    position: absolute; inset: 0; display: none; place-items: center;
+    background: rgba(5,7,13,.82); z-index: 10; flex-direction: column; gap: 14px;
+    font-size: 14px; color: #93a4bd;
+  }
+  #loader.show { display: grid; }
+</style>
+</head>
+<body>
+
+<div id="app">
+  <div id="stage">
+    <video id="video" playsinline muted autoplay></video>
+    <canvas id="overlay"></canvas>
+    <div id="hud"></div>
+    <div id="loader"><div>در حال آماده‌سازی…</div></div>
+  </div>
+
+  <div id="panel">
+    <div id="readout">
+      <div id="numFingers">—</div>
+      <div id="caption">
+        برای شروع، دکمه زیر را بزن
+        <small>پس‌زمینه ساده و نور مناسب برای دقت بهتر</small>
+      </div>
+    </div>
+    <div id="buttons">
+      <button id="btnStart" class="primary">شروع دوربین</button>
+      <button id="btnFlip" disabled>🔄 چرخش</button>
+    </div>
+  </div>
+</div>
+
+<script>
+/* =========================================================================
+   تشخیص دست با الگوریتم‌های کلاسیک بینایی ماشین (بدون مدل آماده)
+   ========================================================================= */
+
+const video    = document.getElementById('video');
+const canvas   = document.getElementById('overlay');
+const ctx      = canvas.getContext('2d');
+const stage    = document.getElementById('stage');
+const hud      = document.getElementById('hud');
+const loader   = document.getElementById('loader');
+const numEl    = document.getElementById('numFingers');
+const captionEl= document.getElementById('caption');
+const btnStart = document.getElementById('btnStart');
+const btnFlip  = document.getElementById('btnFlip');
+
+/* ---------- پارامترها ---------- */
+const PW = 320;                    // عرض پردازش (پیکسل)
+let   PH = 240;                    // ارتفاع پردازش (بعد از شروع ویدیو تنظیم می‌شود)
+
+const MIN_BLOB_AREA   = 600;       // حداقل مساحت دست (پیکسل پردازش)
+const DEFECT_DEPTH_TH = 7;         // حداقل عمق شکاف (پیکسل)
+const DEFECT_ANGLE_TH = 125;       // حداکثر زاویه شکاف (درجه)
+
+/* ---------- وضعیت ---------- */
+let stream = null;
+let facingMode = 'user';
+let running = false;
+let dpr = 1;
+let lastVideoTime = -1;
+let lastFpsTime = performance.now();
+let frames = 0;
+
+let procCanvas, procCtx;           // کانواس مخفی پردازش
+let mask = new Uint8Array(PW * PH);
+let handData = null;               // آخرین خروجی الگوریتم
+
+/* ---------- ابزار ---------- */
+const fa = n => String(n).replace(/\d/g, d => '۰۱۲۳۴۵۶۷۸۹'[d]);
+
+/* =========================================================================
+   ۱) تشخیص رنگ پوست در فضای YCrCb
+   ========================================================================= */
+function skinMaskFromImage(imageData, w, h) {
+  const data = imageData.data;
+  const out = new Uint8Array(w * h);
+  const len = w * h;
+
+  for (let i = 0, p = 0; i < len; i++, p += 4) {
+    const r = data[p], g = data[p + 1], b = data[p + 2];
+
+    // تبدیل به YCrCb
+    const Y  = 0.299 * r + 0.587 * g + 0.114 * b;
+    const Cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+    const Cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+
+    // قواعد تشخیص پوست (ترکیبی از چند قاعده رایج)
+    const maxC = Math.max(g, b);
+    if (Cr >= 133 && Cr <= 173 &&
+        Cb >= 77  && Cb <= 127  &&
+        Y > 80 &&
+        r > g && r > b &&
+        (r - maxC) > 15) {
+      out[i] = 1;
+    }
+  }
+  return out;
+}
+
+/* =========================================================================
+   ۲) عملیات مورفولوژی (۳×۳ کامل)
+   ========================================================================= */
+function dilate(src, w, h) {
+  const dst = new Uint8Array(w * h);
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * w;
+    for (let x = 1; x < w - 1; x++) {
+      if (src[row + x] ||
+          src[row - w + x - 1] || src[row - w + x] || src[row - w + x + 1] ||
+          src[row + x - 1]     ||                     src[row + x + 1]     ||
+          src[row + w + x - 1] || src[row + w + x] || src[row + w + x + 1]) {
+        dst[row + x] = 1;
+      }
+    }
+  }
+  return dst;
+}
+
+function erode(src, w, h) {
+  const dst = new Uint8Array(w * h);
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * w;
+    for (let x = 1; x < w - 1; x++) {
+      if (src[row + x] &&
+          src[row - w + x - 1] && src[row - w + x] && src[row - w + x + 1] &&
+          src[row + x - 1]     &&                     src[row + x + 1]     &&
+          src[row + w + x - 1] && src[row + w + x] && src[row + w + x + 1]) {
+        dst[row + x] = 1;
+      }
+    }
+  }
+  return dst;
+}
+
+/* =========================================================================
+   ۳) بزرگ‌ترین مؤلفه متصل (BFS)
+   ========================================================================= */
+function largestComponent(mask, w, h) {
+  const visited = new Uint8Array(w * h);
+  let bestSize = 0;
+  let bestSeed = -1;
+  let queue = [];
+
+  for (let i = 0; i < w * h; i++) {
+    if (!mask[i] || visited[i]) continue;
+
+    queue.length = 0;
+    queue.push(i);
+    visited[i] = 1;
+    let head = 0;
+
+    while (head < queue.length) {
+      const p = queue[head++];
+      const y = (p / w) | 0;
+      const x = p - y * w;
+
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = y + dy;
+        if (ny < 0 || ny >= h) continue;
+        const nrow = ny * w;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx;
+          if (nx < 0 || nx >= w) continue;
+          const np = nrow + nx;
+          if (mask[np] && !visited[np]) {
+            visited[np] = 1;
+            queue.push(np);
+          }
+        }
+      }
+    }
+
+    if (queue.length > bestSize) {
+      bestSize = queue.length;
+      bestSeed = i;
+    }
+  }
+
+  if (bestSeed === -1) return null;
+
+  // بازسازی ماسک فقط برای بهترین مؤلفه
+  const blob = new Uint8Array(w * h);
+  const q = [bestSeed];
+  blob[bestSeed] = 1;
+  let head = 0;
+  while (head < q.length) {
+    const p = q[head++];
+    const y = (p / w) | 0;
+    const x = p - y * w;
+    for (let dy = -1; dy <= 1; dy++) {
+      const ny = y + dy;
+      if (ny < 0 || ny >= h) continue;
+      const nrow = ny * w;
+      for (let dx = -1; dx <= 1; dx++) {
+        const nx = x + dx;
+        if (nx < 0 || nx >= w) continue;
+        const np = nrow + nx;
+        if (mask[np] && !blob[np]) { blob[np] = 1; q.push(np); }
+      }
+    }
+  }
+
+  return { blob, size: bestSize };
+}
+
+/* =========================================================================
+   ۴) ردیابی مرز — Moore-Neighbor Tracing
+   ========================================================================= */
+function traceContour(blob, w, h) {
+  // شروع: بالاترین-چپ‌ترین پیکسل پیش‌زمینه
+  let sx = -1, sy = -1;
+  outer:
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      if (blob[row + x]) { sx = x; sy = y; break outer; }
+    }
+  }
+  if (sx === -1) return [];
+
+  // ۸ جهت ساعت‌گرد (سیستم مختصات صفحه: y به سمت پایین)
+  // 0=E, 1=SE, 2=S, 3=SW, 4=W, 5=NW, 6=N, 7=NE
+  const dx = [ 1,  1,  0, -1, -1, -1,  0,  1];
+  const dy = [ 0,  1,  1,  1,  0, -1, -1, -1];
+
+  const contour = [];
+  let x = sx, y = sy;
+  let b = 6; // آمده از شمال (پیکسل بالا پس‌زمینه است چون sx topmost است)
+
+  const maxIter = w * h * 2;
+  let iter = 0;
+
+  while (iter++ < maxIter) {
+    contour.push([x, y]);
+
+    let found = false;
+    let d = -1;
+    for (let k = 0; k < 8; k++) {
+      const dir = (b + k) % 8;
+      const nx = x + dx[dir];
+      const ny = y + dy[dir];
+      if (nx >= 0 && nx < w && ny >= 0 && ny < h && blob[ny * w + nx]) {
+        x = nx; y = ny; d = dir; found = true;
+        break;
+      }
+    }
+    if (!found) break;
+
+    // جهت برگشت: پیکسل پس‌زمینه آخر که چک شد
+    // فرمول تجربی: b = ((d - (d&1)) + 6) % 8
+    b = ((d - (d & 1)) + 6) % 8;
+
+    if (x === sx && y === sy && contour.length > 2) break;
+  }
+  return contour;
+}
+
+/* =========================================================================
+   ۵) پوسته محدب — Andrew's Monotone Chain
+   ========================================================================= */
+function convexHull(points) {
+  const pts = points.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  if (pts.length < 3) return pts;
+
+  const cross = (o, a, b) =>
+    (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+
+  const lower = [];
+  for (const p of pts) {
+    while (lower.length >= 2 &&
+           cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) {
+      lower.pop();
+    }
+    lower.push(p);
+  }
+
+  const upper = [];
+  for (let i = pts.length - 1; i >= 0; i--) {
+    const p = pts[i];
+    while (upper.length >= 2 &&
+           cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) {
+      upper.pop();
+    }
+    upper.push(p);
+  }
+
+  lower.pop();
+  upper.pop();
+  return lower.concat(upper);
+}
+
+/* =========================================================================
+   ۶) عیوب محدب (Convexity Defects)
+   ========================================================================= */
+function findDefects(contour, hull) {
+  if (hull.length < 3 || contour.length < 5) return [];
+
+  const defects = [];
+
+  for (let i = 0; i < hull.length; i++) {
+    const a = hull[i];
+    const b = hull[(i + 1) % hull.length];
+
+    const ex = b[0] - a[0];
+    const ey = b[1] - a[1];
+    const eLen = Math.hypot(ex, ey);
+    if (eLen < 1e-3) continue;
+
+    // بزرگ‌ترین فاصله عمودی نقاط کانتور تا خط a→b
+    let maxDist = 0;
+    let maxPoint = null;
+
+    for (const p of contour) {
+      // ضرب خارجی — علامت مشخص می‌کند کدام سمت خط
+      const cross = ex * (p[1] - a[1]) - ey * (p[0] - a[0]);
+      const signed = cross / eLen;
+      // پوسته محدب ساعت‌گرد در مختصات صفحه: نقاط داخلی علامت منفی
+      const dist = -signed;
+      if (dist > maxDist) {
+        maxDist = dist;
+        maxPoint = p;
+      }
+    }
+
+    if (maxPoint && maxDist > DEFECT_DEPTH_TH) {
+      // زاویه در نقطه عیب بین a و b
+      const v1x = a[0] - maxPoint[0], v1y = a[1] - maxPoint[1];
+      const v2x = b[0] - maxPoint[0], v2y = b[1] - maxPoint[1];
+      const m1 = Math.hypot(v1x, v1y) || 1e-6;
+      const m2 = Math.hypot(v2x, v2y) || 1e-6;
+      let cosA = (v1x * v2x + v1y * v2y) / (m1 * m2);
+      cosA = Math.max(-1, Math.min(1, cosA));
+      const ang = Math.acos(cosA) * 180 / Math.PI;
+
+      if (ang < DEFECT_ANGLE_TH) {
+        defects.push({ point: maxPoint, depth: maxDist, angle: ang });
+      }
+    }
+  }
+
+  return defects;
+}
+
+/* =========================================================================
+   ۷) تبدیل مختصات پردازش → بوم overlay (با احتساب object-fit: cover)
+   ========================================================================= */
+function procToOverlay(px, py) {
+  const SW = stage.clientWidth, SH = stage.clientHeight;
+  const VW = video.videoWidth, VH = video.videoHeight;
+  if (!VW || !VH) return [0, 0];
+
+  const scale = Math.max(SW / VW, SH / VH);
+  const displayW = VW * scale;
+  const displayH = VH * scale;
+  const offsetX = (SW - displayW) / 2;
+  const offsetY = (SH - displayH) / 2;
+
+  const x = (offsetX + (px / PW) * displayW) * dpr;
+  const y = (offsetY + (py / PH) * displayH) * dpr;
+  return [x, y];
+}
+
+/* =========================================================================
+   ۸) حلقه اصلی پردازش
+   ========================================================================= */
+function processFrame() {
+  if (!running) return;
+
+  if (video.readyState < 2) {
+    requestAnimationFrame(processFrame);
+    return;
+  }
+
+  // ۱. کپی فریم به کانواس پردازش
+  procCtx.drawImage(video, 0, 0, PW, PH);
+  const imageData = procCtx.getImageData(0, 0, PW, PH);
+
+  // ۲. ماسک پوست
+  let m = skinMaskFromImage(imageData, PW, PH);
+
+  // ۳. مورفولوژی: close (پر کردن حفره‌ها) + open سبک (حذف نویز)
+  m = dilate(m, PW, PH);
+  m = erode(m, PW, PH);
+  m = dilate(m, PW, PH);
+
+  // ۴. بزرگ‌ترین لکه
+  const res = largestComponent(m, PW, PH);
+
+  // پاک کردن overlay
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  if (!res || res.size < MIN_BLOB_AREA) {
+    handData = null;
+    numEl.textContent = '—';
+    captionEl.textContent = 'دستی پیدا نشد — دستت را مقابل دوربین بگیر';
+    updateFps();
+    requestAnimationFrame(processFrame);
+    return;
+  }
+
+  // ۵. مرز
+  const contour = traceContour(res.blob, PW, PH);
+  if (contour.length < 10) {
+    handData = null;
+    numEl.textContent = '—';
+    captionEl.textContent = 'لکه خیلی کوچک است';
+    updateFps();
+    requestAnimationFrame(processFrame);
+    return;
+  }
+
+  // ۶. پوسته محدب
+  const hull = convexHull(contour);
+
+  // ۷. عیوب محدب
+  const defects = findDefects(contour, hull);
+
+  // ۸. تفسیر
+  //    فینگر ≈ تعداد شکاف‌های بین انگشت + ۱ (اگر حداقل یک شکاف باشد)
+  //    اگر شکاف نبود → مشت
+  const fingerCount = defects.length === 0 ? 0 : defects.length + 1;
+
+  handData = { contour, hull, defects, fingerCount };
+
+  // ۹. رسم روی overlay
+  drawOverlay(contour, hull, defects);
+
+  // ۱۰. به‌روزرسانی UI
+  numEl.textContent = fa(fingerCount);
+  let txt;
+  if (fingerCount === 0)      txt = 'مشت ✊ (یا لکه بدون شکاف)';
+  else if (fingerCount === 1) txt = 'یک انگشت ☝️';
+  else if (fingerCount === 2) txt = 'دو ✌️';
+  else if (fingerCount === 3) txt = 'سه 🖖';
+  else if (fingerCount === 4) txt = 'چهار 🖐️';
+  else if (fingerCount === 5) txt = 'کف دست باز ✋';
+  else                        txt = `${fa(fingerCount)} انگشت (تخمین)`;
+  captionEl.textContent = txt;
+
+  updateFps();
+  requestAnimationFrame(processFrame);
+}
+
+/* ---------- رسم ---------- */
+function drawOverlay(contour, hull, defects) {
+  // مرز: سبز کم‌رنگ
+  ctx.lineWidth = 1.5 * dpr;
+  ctx.strokeStyle = 'rgba(74, 222, 128, .55)';
+  ctx.beginPath();
+  for (let i = 0; i < contour.length; i++) {
+    const [x, y] = procToOverlay(contour[i][0], contour[i][1]);
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+
+  // پوسته محدب: فیروزه‌ای
+  ctx.lineWidth = 2.5 * dpr;
+  ctx.strokeStyle = 'rgba(56, 189, 248, .95)';
+  ctx.beginPath();
+  for (let i = 0; i < hull.length; i++) {
+    const [x, y] = procToOverlay(hull[i][0], hull[i][1]);
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+  ctx.stroke();
+
+  // رأس‌های پوسته
+  for (const h of hull) {
+    const [x, y] = procToOverlay(h[0], h[1]);
+    ctx.beginPath();
+    ctx.arc(x, y, 3.5 * dpr, 0, Math.PI * 2);
+    ctx.fillStyle = '#38bdf8';
+    ctx.fill();
+  }
+
+  // عیوب: قرمز
+  for (const d of defects) {
+    const [x, y] = procToOverlay(d.point[0], d.point[1]);
+    const r = Math.max(4, Math.min(12, d.depth * 0.6)) * dpr;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(244, 63, 94, .55)';
+    ctx.fill();
+    ctx.lineWidth = 2 * dpr;
+    ctx.strokeStyle = '#f43f5e';
+    ctx.stroke();
+  }
+}
+
+/* ---------- FPS ---------- */
+function updateFps() {
+  frames++;
+  const now = performance.now();
+  if (now - lastFpsTime > 600) {
+    const fps = Math.round(frames * 1000 / (now - lastFpsTime));
+    hud.textContent = `${fa(fps)} فریم بر ثانیه`;
+    frames = 0;
+    lastFpsTime = now;
+  }
+}
+
+/* =========================================================================
+   راه‌اندازی
+   ========================================================================= */
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const rect = stage.getBoundingClientRect();
+  canvas.width  = Math.max(1, Math.round(rect.width  * dpr));
+  canvas.height = Math.max(1, Math.round(rect.height * dpr));
+  canvas.style.width  = rect.width + 'px';
+  canvas.style.height = rect.height + 'px';
+}
+window.addEventListener('resize', resize);
+window.addEventListener('orientationchange', () => setTimeout(resize, 250));
+
+function initProc() {
+  if (!procCanvas) {
+    procCanvas = document.createElement('canvas');
+    procCtx = procCanvas.getContext('2d', { willReadFrequently: true });
+  }
+  // ارتفاع پردازش را با نسبت تصویر هماهنگ کن
+  const vw = video.videoWidth || 4, vh = video.videoHeight || 3;
+  PH = Math.round(PW * vh / vw);
+  procCanvas.width = PW;
+  procCanvas.height = PH;
+  mask = new Uint8Array(PW * PH);
+}
+
+async function startCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: { ideal: facingMode }, width: { ideal: 1280 }, height: { ideal: 720 } },
+    audio: false
+  });
+  video.srcObject = stream;
+  await video.play();
+  stage.classList.toggle('mirror', facingMode === 'user');
+  resize();
+  initProc();
+}
+
+btnStart.addEventListener('click', async () => {
+  btnStart.disabled = true;
+  loader.classList.add('show');
+  try {
+    await startCamera();
+    loader.classList.remove('show');
+    btnStart.style.display = 'none';
+    btnFlip.disabled = false;
+
+    running = true;
+    lastFpsTime = performance.now();
+    frames = 0;
+    requestAnimationFrame(processFrame);
+  } catch (err) {
+    console.error(err);
+    loader.classList.remove('show');
+    btnStart.disabled = false;
+    let msg = 'خطا: ' + (err?.message || err);
+    if (err?.name === 'NotAllowedError') msg = 'دسترسی به دوربین رد شد.';
+    else if (err?.name === 'NotFoundError') msg = 'دوربینی پیدا نشد.';
+    else if (location.protocol === 'http:') msg = 'برای دوربین باید روی HTTPS یا localhost باشی.';
+    captionEl.textContent = msg;
+  }
+});
+
+btnFlip.addEventListener('click', async () => {
+  if (!running) return;
+  btnFlip.disabled = true;
+  try {
+    facingMode = facingMode === 'user' ? 'environment' : 'user';
+    await startCamera();
+  } catch (e) { console.warn(e); }
+  btnFlip.disabled = false;
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    running = false;
+  } else if (stream && btnStart.style.display =
